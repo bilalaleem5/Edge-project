@@ -1,0 +1,412 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{placeins}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes.geometric,fit,calc}
+\usepackage[hidelinks]{hyperref}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em T\kern-.1667em\lower.7ex\hbox{E}\kern-.125em X}}
+
+\newcommand{\tool}[1]{\texttt{#1}}
+\graphicspath{{figures/}}
+
+\begin{document}
+
+\title{Quantization Trade-offs for Edge LLM Deployment:\\
+A Controlled \texttt{llama.cpp} Study with KL-Divergence Fidelity Analysis}
+
+\author{\IEEEauthorblockN{Bilal Aleem}
+\IEEEauthorblockA{BS Data Science (Reg.\ No.\ 1221866)\\
+FAST National University of Computer and Emerging Sciences (FAST-NUCES), Islamabad, Pakistan\\
+R\&D Project Report}}
+
+\maketitle
+
+\begin{abstract}
+Running large language models (LLMs) on edge devices is attractive for latency, cost, privacy and offline operation, but weight memory and bandwidth are the binding constraints. Post-training weight quantization is the most widely used remedy, yet its practical accuracy--memory--speed trade-off is usually reported for very large models and with perplexity or benchmark accuracy alone. This report studies one technique against one baseline in one setting: weight-only quantization in \texttt{llama.cpp} (Q8\_0, Q6\_K, Q5\_K\_M, Q4\_K\_M, Q4\_0, Q3\_K\_M, Q2\_K) against an F16 baseline, on a single CPU core. Because the originally planned TinyLlama-1.1B weights could not be downloaded in the execution environment, we train a 5.5M-parameter Llama-architecture model from scratch and run the identical GGUF quantization and evaluation pipeline. Quality is measured on a held-out book by paired perplexity change, mean KL divergence from the F16 output distribution, and top-1 agreement with F16; efficiency by file size, measured bits per weight, throughput and peak resident memory. Q8\_0 is statistically indistinguishable from F16 on perplexity (1.87$\times$ smaller); Q4\_K\_M gives 3.08$\times$ compression for a +0.15\% perplexity change and 96.5\% top-1 agreement; Q2\_K (effectively 3.58 bits per weight) costs +1.1\% perplexity but changes the top-1 token at 12.2\% of positions. Perplexity therefore understates the damage that KL divergence and top-1 agreement expose. Quantized variants were 1.3--2.7$\times$ faster in prompt processing and 1.8--4.2$\times$ in generation than F16, but ordering among quantized variants was not reproducible across runs. All limitations, notably the model scale, are stated explicitly.
+\end{abstract}
+
+\begin{IEEEkeywords}
+edge intelligence, large language models, post-training quantization, GGUF, llama.cpp, KL divergence, on-device inference
+\end{IEEEkeywords}
+
+%--------------------------------------------------------------------
+\section{Introduction}
+Moving language-model inference from the cloud to the device where data is produced promises lower latency, no per-token API cost, data that never leaves the device, and operation without connectivity. The obstacle is resources. A 7B-parameter model stored in FP16 needs about 14~GB for weights alone, before the key--value cache grows with context, while edge devices offer limited RAM or VRAM, narrow memory bandwidth, and strict power and thermal budgets. Balancing quality, latency, memory, energy and cost is the central deployment problem.
+
+A large literature attacks this problem at several levels: model compression (quantization, pruning, distillation), efficient inference (speculative decoding, KV-cache optimization, flash offloading), small or mobile-oriented architectures, and distributed cloud--edge designs. Individually these techniques are well studied, but results are scattered across papers that use different models, benchmarks and hardware, which makes it hard for a practitioner to decide which technique to use for which device.
+
+This report starts from a broader R\&D proposal that planned a survey-style taxonomy and a small empirical validation. Here we deliver the empirical part with depth rather than breadth: \emph{one} technique (weight-only post-training quantization), \emph{one} baseline (F16), \emph{one} inference engine (\texttt{llama.cpp}). The question addressed is the proposal's second research question: \emph{how much accuracy is traded for memory and speed under varying quantization levels?}
+
+\textbf{Scope and deviation from the proposal.} The proposal planned TinyLlama-1.1B and an MMLU subset. The execution environment used for this work could not reach the model hosting service, so TinyLlama weights could not be obtained. We therefore trained a small Llama-architecture model from scratch (Section~\ref{sec:model}) and ran the same quantization pipeline on it. MMLU is not meaningful for a model trained on literary text, so it is replaced by KL divergence and top-1 agreement against the F16 model (Section~\ref{sec:metrics}). Results are valid for this model and setup and \emph{must not} be quoted as TinyLlama results.
+
+\textbf{Contributions.}
+\begin{enumerate}
+\item A fully reproducible pipeline (training, GGUF export, quantization, evaluation) with all scripts, logs and terminal evidence (Appendix~\ref{app:evidence}).
+\item A measurement of seven quantization levels against F16 using paired perplexity change with a noise floor, mean KL divergence and top-1 agreement, rather than perplexity alone.
+\item Measured effective bits per weight for each recipe, showing that nominal labels (e.g.\ ``Q2\_K'') overstate the actual compression because \texttt{llama.cpp} mixes tensor types.
+\item An honest account of speed measurements on a shared single core, including which conclusions repeated across independent runs and which did not.
+\end{enumerate}
+
+%--------------------------------------------------------------------
+\section{Background and Related Work}
+\subsection{Edge intelligence}
+Zhou et al.~\cite{zhou2019edge} survey edge intelligence: the architectures, frameworks and key techniques for running deep-learning training and inference at the network edge, motivated by latency, cost and privacy limits of cloud-only AI. Their work predates modern LLM-scale constraints, which is exactly where the memory wall appears.
+
+\subsection{Post-training quantization of LLMs}
+Quantization represents weights (and possibly activations) with fewer bits~\cite{jacob2018quantization}. LLM.int8()~\cite{dettmers2022llmint8} addresses 8-bit matrix multiplication for transformers at scale. GPTQ~\cite{frantar2023gptq} is a one-shot weight-quantization method based on approximate second-order information that reaches 3--4 bits per weight on models up to 175B parameters with small accuracy loss, and reports some usable results at 2-bit and ternary levels. AWQ~\cite{lin2024awq} observes that weights are not equally important and that protecting a small fraction of salient channels, identified from activation statistics rather than weights, greatly reduces quantization error; with its TinyChat system it reports more than 3$\times$ speedup over a Hugging Face FP16 implementation on desktop and mobile GPUs. Dettmers and Zettlemoyer~\cite{dettmers2023kbit} study how bit precision trades off against model size. These works are primarily weight-quantization algorithms evaluated on large models.
+
+\subsection{Quantization in \texttt{llama.cpp}}
+\texttt{llama.cpp}~\cite{gerganov2023llamacpp} stores models in the GGUF format and offers block-wise quantization recipes. Legacy types (Q8\_0, Q4\_0) quantize blocks of weights with one scale each; ``K-quant'' types (Q2\_K to Q6\_K) use larger super-blocks with finer-grained scales, and the ``\_M'' recipes assign different types to different tensors. The tool also provides a perplexity mode that can save a reference model's output distribution and compare quantized models against it (KL divergence, top-token agreement), which we use here. These recipes are widely used in practice but are documented mostly in code and community notes rather than in the academic literature, which motivates a controlled measurement.
+
+\subsection{Inference-level techniques and small models}
+Speculative decoding~\cite{leviathan2023speculative} accelerates autoregressive sampling without changing the output distribution by verifying tokens proposed by a smaller draft model in parallel (2--3$\times$ on T5-XXL). LLM in a flash~\cite{alizadeh2024flash} stores parameters in flash memory and loads them on demand, with windowing and row--column bundling, to run models up to twice the available DRAM. MobileLLM~\cite{liu2024mobilellm} designs sub-billion-parameter models for on-device use through deep-and-thin architectures, embedding sharing and grouped-query attention, and TinyLlama~\cite{zhang2024tinyllama} is a 1.1B-parameter open model with the Llama architecture~\cite{touvron2023llama}. These are complementary to quantization and are not evaluated here.
+
+\subsection{Gap}
+Existing studies optimize isolated layers of the stack and typically report perplexity or task accuracy on large models. Few report, for the widely deployed GGUF recipes, a fidelity measure that is sensitive to small output changes together with efficiency numbers and the uncertainty of those numbers. The practitioner's open question is which technique, which architecture and which constraints suit which device, and answering it requires comparable measurements across accuracy, latency, memory and energy. Table~\ref{tab:related} summarizes how the cited works relate to this study, and Fig.~\ref{fig:taxonomy} places the study within the proposed taxonomy of edge-LLM deployment techniques.
+
+\begin{table*}[!t]
+\caption{Related work, the level of the stack it addresses, and its relation to this study.}
+\label{tab:related}
+\centering\footnotesize
+\begin{tabular}{@{}p{3.5cm}p{1.8cm}p{6.0cm}p{5.2cm}@{}}
+\toprule
+Work & Level & Contribution & Limitation / relation to this study\\\midrule
+Zhou et al.~\cite{zhou2019edge} & Survey & Edge-intelligence architectures and techniques & Predates LLM-scale memory limits\\
+Frantar et al.~\cite{frantar2023gptq} (GPTQ) & Model & One-shot 3--4-bit weight quantization & Weight-only; evaluated on large models\\
+Lin et al.~\cite{lin2024awq} (AWQ) & Model & Activation-aware protection of salient channels & Hardware and kernel dependent\\
+Leviathan et al.~\cite{leviathan2023speculative} & Inference & Speculative decoding & Requires a smaller draft model\\
+Alizadeh et al.~\cite{alizadeh2024flash} & Inference & Flash-resident weights, windowing & Bound by storage I/O speed\\
+Liu et al.~\cite{liu2024mobilellm} (MobileLLM) & Architecture & Sub-billion models for on-device use & Lower general capability\\
+\textbf{This study} & Model & Controlled GGUF recipe sweep with KLD and top-1 fidelity, speed, memory & Small model; one CPU; single seed\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}[font=\small,
+ box/.style={draw,rounded corners=2pt,align=left,minimum height=6.5mm,inner sep=3pt,fill=gray!8,anchor=north west},
+ hl/.style={draw=black,very thick,rounded corners=2pt,align=left,minimum height=6.5mm,inner sep=3pt,fill=green!18,anchor=north west},
+ top/.style={draw,rounded corners=2pt,align=center,minimum height=8mm,fill=blue!10,font=\small\bfseries},
+ grp/.style={draw,rounded corners=2pt,align=center,minimum height=7mm,fill=blue!6,font=\small\bfseries}]
+\node[top] (root) {Edge LLM deployment};
+\node[draw,dashed,rounded corners=2pt,above=3mm of root,font=\small] (ev) {Evaluation dimensions: accuracy, latency, memory, energy};
+\node[grp,below left=9mm and 40mm of root] (m) {Model-level};
+\node[grp,below=9mm of root] (i) {Inference-level};
+\node[grp,below right=9mm and 40mm of root] (a) {Architecture-level};
+\draw (root)--(m); \draw (root)--(i); \draw (root)--(a);
+\node[hl] (q) at ($(m.south west)+(5mm,-4.0mm)$) {Quantization (this study)};
+\node[box] (p) at ($(m.south west)+(5mm,-12.8mm)$) {Pruning};
+\node[box] (d) at ($(m.south west)+(5mm,-21.6mm)$) {Distillation};
+\node[box] (s) at ($(i.south west)+(5mm,-4.0mm)$) {Speculative decoding};
+\node[box] (k) at ($(i.south west)+(5mm,-12.8mm)$) {KV-cache optimization};
+\node[box] (f) at ($(i.south west)+(5mm,-21.6mm)$) {Flash / memory offloading};
+\node[box] (sl) at ($(a.south west)+(5mm,-4.0mm)$) {Small language models};
+\node[box] (od) at ($(a.south west)+(5mm,-12.8mm)$) {On-device inference};
+\node[box] (ce) at ($(a.south west)+(5mm,-21.6mm)$) {Cloud--edge collaboration};
+\node[box] (si) at ($(a.south west)+(5mm,-30.400000000000002mm)$) {Split inference};
+\path (m.south west) ++(2.5mm,0) coordinate (tm);
+\path (i.south west) ++(2.5mm,0) coordinate (ti);
+\path (a.south west) ++(2.5mm,0) coordinate (ta);
+\draw (tm) -- (tm |- d.west); \draw (ti) -- (ti |- f.west); \draw (ta) -- (ta |- si.west);
+\foreach \g/\c in {m/q,m/p,m/d,i/s,i/k,i/f,a/sl,a/od,a/ce,a/si} {
+  \draw (t\g |- \c.west) -- (\c.west);
+}
+\end{tikzpicture}
+\caption{Proposed taxonomy of edge-LLM deployment techniques. This report studies only the highlighted branch (weight quantization); the other branches are outside its scope.}
+\label{fig:taxonomy}
+\end{figure*}
+
+%--------------------------------------------------------------------
+\section{Problem Statement and Research Questions}
+The proposal formulated four research questions: (RQ1) what are the main technical challenges of deploying LLMs on resource-constrained edge devices; (RQ2) how much accuracy is traded for memory and speed under varying quantization levels; (RQ3) which architectures suit which use cases; and (RQ4) which research gaps remain in security, energy efficiency and standardized evaluation. \textbf{This report answers RQ2 only}, within the limits of the model and hardware described below. RQ1, RQ3 and RQ4 are treated in the literature discussion but are not tested empirically.
+
+Concretely, for a fixed trained model we ask: given an F16 baseline and seven GGUF quantization recipes, (a) how large is each variant and what is its effective bits per weight; (b) how far does each variant's output distribution move from the F16 distribution on unseen text; and (c) what throughput, latency estimate and memory footprint does each achieve on a single CPU core?
+
+%--------------------------------------------------------------------
+\section{Methodology}
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}[font=\footnotesize,node distance=5mm,
+ b/.style={draw,rounded corners=2pt,align=center,minimum height=10mm,minimum width=19mm,fill=blue!8},
+ e/.style={draw,rounded corners=2pt,align=center,minimum height=10mm,minimum width=26mm,fill=green!14},
+ ar/.style={-{Stealth[length=2mm]}}]
+\node[b] (g) {Gutenberg\\18 books};
+\node[b,right=of g] (s) {Split\\by book};
+\node[b,right=of s] (t) {BPE tokenizer\\4096 vocab};
+\node[b,right=of t] (tr) {JAX training\\500 steps};
+\node[b,right=of tr] (x) {GGUF F32\\export};
+\node[b,right=of x] (qz) {llama-quantize\\7 recipes + F16};
+\node[e,right=of qz] (ev) {Evaluation:\\PPL, KLD, top-1,\\speed, RSS};
+\foreach \a/\c in {g/s,s/t,t/tr,tr/x,x/qz,qz/ev} {\draw[ar] (\a)--(\c);}
+\end{tikzpicture}
+\caption{Experimental pipeline. Every stage is scripted (Appendix~\ref{app:repro}) and its terminal output is reproduced in Appendix~\ref{app:evidence}.}
+\label{fig:pipeline}
+\end{figure*}
+
+\subsection{Overview}
+The pipeline in Fig.~\ref{fig:pipeline} has six stages: corpus preparation, tokenizer training, model training, GGUF export, quantization and evaluation. All experiments ran on a single shared virtual CPU core (Intel Xeon @ 2.10~GHz, 3992~MiB RAM, no GPU) with Python 3.12.3, JAX 0.12.0.1~\cite{bradbury2018jax}, SentencePiece 0.2.3~\cite{kudo2018sentencepiece} and \texttt{llama.cpp}~\cite{gerganov2023llamacpp} at commit \texttt{de32b26}. Fig.~\ref{fig:shot_env} shows the environment.
+
+\subsection{Data}
+\label{sec:data}
+We use the Project Gutenberg subset distributed with NLTK~\cite{bird2009nltk} (18 public-domain books). To avoid leakage the split is by whole book: \emph{validation} is Austen's \emph{Persuasion}, \emph{test} is Chesterton's \emph{The Wisdom of Father Brown} (1914)\footnote{Files \texttt{austen-persuasion.txt} and \texttt{chesterton-brown.txt} of the NLTK Gutenberg corpus; titles taken from the first line of each file.}, and the remaining 16 books form the training set (10.83~MB). The King James Bible is 4.33~MB of that (about 40\%), which strongly influences the model's style (Section~\ref{sec:qual}). A SentencePiece BPE tokenizer~\cite{kudo2018sentencepiece} with a 4096-piece vocabulary and byte fallback is trained on the training split only. This yields 3,389,060 training, 135,368 validation and 124,301 test tokens (Fig.~\ref{fig:shot_data}).
+
+\subsection{Model}
+\label{sec:model}
+The model follows the Llama architecture~\cite{touvron2023llama}: pre-normalization with RMSNorm~\cite{zhang2019rmsnorm}, rotary position embeddings~\cite{su2021roformer}, SwiGLU feed-forward blocks~\cite{shazeer2020glu}, no biases and an untied output matrix (Table~\ref{tab:arch}). It has 5,507,328 parameters. The two vocabulary matrices (token embedding and output head) hold 2,097,152 of them (38.1\%), a much larger share than in billion-parameter models; this matters for the interpretation of compression ratios (Section~\ref{sec:disc}).
+
+\begin{table}[!t]
+\caption{Model hyperparameters.}
+\label{tab:arch}
+\centering
+\begin{tabular}{@{}ll@{}}
+\toprule
+Hyperparameter & Value\\\midrule
+Layers / heads / head dim & 4 / 4 / 64\\
+Hidden size / FFN size & 256 / 768\\
+Vocabulary / context length & 4096 / 256\\
+Attention & multi-head (no GQA)\\
+Position encoding & RoPE ($\theta=10^4$), interleaved layout\\
+Normalization / activation & RMSNorm ($\epsilon=10^{-5}$) / SwiGLU\\
+Output head & untied\\
+Parameters & 5.51\,M\\\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Training}
+The model is trained from scratch in JAX on one CPU core with AdamW~\cite{loshchilov2019adamw} ($\beta=(0.9,0.95)$, weight decay 0.1 on matrices, gradient clipping at 1.0), peak learning rate $3\times10^{-3}$ with 30 warm-up steps and cosine decay to 10\% of the peak, batch size $16\times256$ tokens, for 500 steps (2.05\,M tokens, about 0.6 epoch of the training set; wall-clock 996.5~s). Validation loss on sampled windows of the validation book fell from 5.487 (step 100) to 4.541 (step 499), i.e.\ perplexity 241.6 to 93.7 (Fig.~\ref{fig:train} and Fig.~\ref{fig:shot_train}). The model is clearly under-trained; this is a limitation discussed in Section~\ref{sec:limits}.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=0.95\columnwidth]{train_curve.png}
+\caption{Training and validation loss (plotted from the training log).}
+\label{fig:train}
+\end{figure}
+
+\subsection{Export and validity check}
+Weights are written to a GGUF file in F32 using the GGUF Python writer, with RoPE implemented in the interleaved pair layout that \texttt{llama.cpp} uses for the Llama architecture, so no weight permutation is needed. As a correctness check, \texttt{llama.cpp} perplexity on an early checkpoint (step 100) was about 278 against a JAX validation perplexity of about 242; a wrong rotary layout would give a value close to the vocabulary size. The two figures were measured on different text windows and are not expected to be equal, so the check is a sanity check, not a numerical equivalence proof. The exporter's terminal output is in Fig.~\ref{fig:shot_export}.
+
+\subsection{Quantization recipes}
+The F32 GGUF is converted with \texttt{llama-quantize} using default settings (no importance matrix) to F16 (baseline), Q8\_0, Q6\_K, Q5\_K\_M, Q4\_K\_M, Q4\_0, Q3\_K\_M and Q2\_K. The tool reports the resulting size and bits per weight (BPW); we report these measured values rather than nominal ones. Per-tensor choices are visible in the tool's log (Fig.~\ref{fig:shot_quant}); for Q4\_K\_M and Q2\_K the output matrix is kept in Q6\_K and, for Q2\_K, the FFN down-projection uses Q3\_K, which is why the effective BPW exceeds the label.
+
+\subsection{Metrics}
+\label{sec:metrics}
+Let $p_\text{ref}(\cdot\mid x_{<t})$ be the F16 model's next-token distribution and $p_q$ that of a quantized variant over the test text of $N$ tokens, evaluated in non-overlapping 256-token windows.
+
+\emph{Perplexity:} $\mathrm{PPL}=\exp\!\big(-\tfrac1N\sum_t\log p(x_t\mid x_{<t})\big)$. Because variants are evaluated on identical text, we report the \emph{paired} change $\Delta\mathrm{PPL}=\exp\!\big(\overline{\ln(\mathrm{PPL}_q/\mathrm{PPL}_\text{ref})}\big)-1$ with the standard error reported by \texttt{llama-perplexity} for that paired log-ratio. The standard error of an individual PPL (about $\pm1.2$ here) is far larger than paired differences and is not the right yardstick for comparing variants. Reference logits are stored once by the F16 model; scoring the F16 model against its own stored logits gives a \emph{noise floor} of $+0.0095\pm0.0067\%$.
+
+\emph{KL divergence:} $\mathrm{KLD}=\tfrac1N\sum_t D_\mathrm{KL}\!\big(p_\text{ref}(\cdot\mid x_{<t})\,\|\,p_q(\cdot\mid x_{<t})\big)$~\cite{kullback1951information}, in nats.
+
+\emph{Top-1 agreement:} the percentage of positions where $\arg\max p_q=\arg\max p_\text{ref}$.
+
+\emph{Speed:} \texttt{llama-bench}, one thread, prompt processing of 32 tokens (pp32) and generation of 64 tokens (tg64) in tokens/s; two independent runs (5 and 10 repetitions). \emph{TTFT} is estimated as $32/\text{pp32}+1/\text{tg64}$ for a 32-token prompt and is an estimate, not a measured latency. \emph{Memory:} peak resident set size of the benchmark process. \emph{Energy was not measured} (no power counters in the environment).
+
+%--------------------------------------------------------------------
+\section{Results}
+\subsection{Size and fidelity}
+Table~\ref{tab:quality} and Figs.~\ref{fig:dppl}--\ref{fig:top1} summarize size and fidelity against F16 on the held-out book (F16 test perplexity 112.02$\pm$1.20; 485 windows). Terminal evidence is in Figs.~\ref{fig:shot_ppl} and~\ref{fig:shot_results}.
+
+\begin{table}[!t]
+\caption{Size and fidelity against the F16 baseline on the held-out test book. $\Delta$PPL is the paired change $\pm$ 1 s.e.; KLD is mean KL divergence from the F16 distribution (nats, $\times10^{3}$); Top-1 is agreement with the F16 argmax. Noise floor of $\Delta$PPL: $+0.0095\pm0.0067$\%.}
+\label{tab:quality}
+\centering
+\footnotesize\setlength{\tabcolsep}{2.5pt}
+\input{tables/quality.tex}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=0.95\columnwidth]{fig_dppl.png}
+\caption{Paired perplexity change versus compression ratio.}
+\label{fig:dppl}
+\end{figure}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=0.95\columnwidth]{fig_kld.png}
+\caption{Mean KL divergence of each variant from the F16 output distribution (log scale).}
+\label{fig:kld}
+\end{figure}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=0.95\columnwidth]{fig_top1.png}
+\caption{Top-1 token agreement with the F16 model.}
+\label{fig:top1}
+\end{figure}
+
+\subsection{Throughput, latency and memory}
+Table~\ref{tab:speed} lists throughput from two independent \texttt{llama-bench} runs and peak RSS; Table~\ref{tab:ratios} gives speedups relative to the F16 result \emph{of the same run}, and Fig.~\ref{fig:speed} plots generation speed. A third run covering only F16 and Q4\_K\_M is shown in Fig.~\ref{fig:shot_bench}.
+
+\begin{table}[!t]
+\caption{Throughput (tokens/s, one thread) in two independent runs (r1: 5 repetitions, r2: 10) and peak RSS.}
+\label{tab:speed}
+\centering
+\small
+\input{tables/speed.tex}
+\end{table}
+
+\begin{table}[!t]
+\caption{Speedup over F16 within the same run.}
+\label{tab:ratios}
+\centering
+\small
+\input{tables/ratios.tex}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=0.98\columnwidth]{fig_speed.png}
+\caption{Generation speed (tg64) in two independent runs. Error bars are the standard deviation over repetitions within a run and do not capture the between-run variation.}
+\label{fig:speed}
+\end{figure}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=0.95\columnwidth]{fig_mem.png}
+\caption{Peak resident memory of the benchmark process and GGUF file size.}
+\label{fig:mem}
+\end{figure}
+
+\subsection{Qualitative samples}
+\label{sec:qual}
+Fig.~\ref{fig:shot_gen} shows greedy continuations of one prompt from three variants. All three produce Bible-like text, reflecting the 40\% share of the King James Bible in the training data, and they diverge in wording. Three single greedy samples from an under-trained model are anecdotes; they illustrate drift but support no quantitative claim.
+
+%--------------------------------------------------------------------
+\section{Discussion}
+\label{sec:disc}
+\textbf{(1) 8-bit is effectively free here.} Q8\_0 is 1.87$\times$ smaller than F16 and its paired $\Delta$PPL ($+0.011\pm0.008$\%) is the same as the noise floor. Its top-1 agreement is still 99.27\%, so a fraction of a percent of positions change their top token even when perplexity is unchanged.
+
+\textbf{(2) The practical knee is around 4--5 bits.} Q5\_K\_M and Q6\_K are 2.3--2.5 standard errors above the noise floor (about 0.03\%); Q4\_K\_M (3.08$\times$ compression, +0.149\%, 96.45\% top-1) and Q4\_0 (3.20$\times$, +0.199\%, 95.81\%) are clearly separable from F16 (6.8 and 7.6 standard errors) while remaining under 0.2\% in perplexity. For about 4\% more bytes, Q4\_K\_M is closer to F16 than Q4\_0 on every fidelity metric (KLD 1.30 vs 1.92$\times10^{-3}$), consistent with K-quants' finer scale structure.
+
+\textbf{(3) Perplexity understates drift.} Q2\_K changes perplexity by only 1.1\% but its mean KLD is about 15$\times$ that of Q4\_K\_M and it disagrees with F16 on the top token at 12.2\% of positions. Likewise Q6\_K and Q8\_0 are close in perplexity yet differ in KLD by roughly a factor of six. KL divergence and top-1 agreement are more sensitive and should accompany perplexity. A possible explanation, which we did not test, is that this model's predictions have high entropy (perplexity above 100), so rank changes among near-tied tokens move the log-likelihood little.
+
+\textbf{(4) Nominal labels overstate compression.} The measured BPW (Table~\ref{tab:quality}) are 5.10 for Q4\_K\_M and 3.58 for Q2\_K, not 4 and 2: \texttt{llama.cpp} keeps the output matrix at higher precision in these recipes (Q6\_K) and mixes tensor types. In this model the vocabulary matrices are 38\% of the parameters, so keeping the output head at higher precision weighs more than it would in a billion-parameter model; the compression ratios reported here would likely be closer to the nominal ones at larger scale (not tested).
+
+\textbf{(5) Speed: a robust direction, an unreliable ordering.} Against the F16 result of the same run, quantized variants were 1.3--2.7$\times$ faster in prompt processing and 1.8--4.2$\times$ in generation (Table~\ref{tab:ratios}). However, absolute numbers moved a lot between runs on the shared core: F16 generation was 1397, 1712 and 2234 tokens/s in the three runs, and, for example, Q4\_K\_M's speedup was 2.08$\times$ in run 1 and 3.03$\times$ in run 2. Only Q4\_0 had the highest generation speed in both main runs, a result we do not explain (simpler dequantization is a hypothesis). Prompt-processing standard deviations in the third run (Fig.~\ref{fig:shot_bench}) overlap between F16 and Q4\_K\_M. We therefore claim only that quantized variants were faster than F16 and that ordering among them is not established. Why F16 was slowest was not investigated; the processor exposes AVX512-FP16, so a missing instruction is not an obvious explanation.
+
+\textbf{(6) Memory.} Peak RSS fell from 31.6~MiB (F16) to 18.4~MiB (Q2\_K), a 13.2~MiB reduction against an 8.2~MiB reduction in file size (Fig.~\ref{fig:mem}); we did not isolate the cause. For a 5.5M-parameter model the runtime overhead dominates RSS, so this does not extrapolate to models where weights dominate.
+
+\textbf{Practical guidance, with scope.} For a model like this one, on a CPU, a 4--5-bit K-quant is a reasonable default; 8-bit adds little over it in quality terms but costs nearly twice the memory; and the lowest-bit recipes should be validated with KL divergence or top-1 agreement, not perplexity alone. Whether the same cut-offs hold at 1B parameters or on ARM edge devices is open.
+
+\subsection{Limitations and threats to validity}
+\label{sec:limits}
+\begin{itemize}
+\item \textbf{Model scale and training.} A 5.5M-parameter model trained for 0.6 epoch on literary English is not TinyLlama. Sensitivity to quantization depends on model scale~\cite{dettmers2023kbit}; the shape of the curves, not the absolute values, is the finding.
+\item \textbf{Single seed, single test book.} One training run and one held-out book. The reported standard errors describe uncertainty over test tokens, treated as independent, and not over training seeds or text domains.
+\item \textbf{Tokenization.} Perplexity is computed by \texttt{llama.cpp}'s own tokenization of the test text, which may differ slightly from the SentencePiece tokenization used in training.
+\item \textbf{Hardware.} One shared virtual core on a server CPU, no GPU, no ARM device, and the CPU exposes AVX512 extensions that typical edge devices lack. Absolute speeds are not edge-device numbers.
+\item \textbf{Scope of techniques.} Weight-only quantization with default recipes: no importance matrix, no KV-cache or activation quantization, no pruning, distillation, speculative decoding, flash offloading or split inference. Energy and MMLU are not measured.
+\item \textbf{Reference.} KL divergence and top-1 agreement are measured against the F16 model, not against ground-truth labels; they measure fidelity to the baseline, not task accuracy.
+\end{itemize}
+
+%--------------------------------------------------------------------
+\section{Conclusion and Future Work}
+For the studied model and setup, weight-only quantization in \texttt{llama.cpp} offers a favourable trade-off down to roughly 4--5 effective bits per weight, with Q4\_K\_M giving 3.08$\times$ compression for a +0.15\% perplexity change; the cliff appears at the 3--4 effective-bit recipes, where top-1 agreement falls to 87.8\% (Q2\_K) even though perplexity moves by about 1\%. Methodologically, paired perplexity with a noise floor, KL divergence and top-1 agreement separate recipes that perplexity alone cannot. Speed gains over F16 were consistent in direction but noisy in size on the shared core.
+
+Directly useful next steps are: (i) rerun the identical scripts on TinyLlama-1.1B where the weights are accessible; (ii) measure on real edge hardware (e.g.\ a Raspberry Pi-class ARM board or a phone) with energy counters; (iii) add importance-matrix quantization and KV-cache quantization; and (iv) extend beyond quantization to the other branches of the taxonomy in Fig.~\ref{fig:taxonomy}.
+
+\section*{Acknowledgment}
+This work was carried out as an R\&D project at FAST-NUCES. All scripts and logs needed to reproduce the results are included with this report.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+%====================================================================
+\appendices
+\section{Reproducibility}
+\label{app:repro}
+Scripts are in \texttt{scripts/}: \texttt{01\_prep.py} (splits, tokenizer), \texttt{02\_train\_jax.py} (training), \texttt{03\_export\_gguf.py} (GGUF export), \texttt{04\_bench.py} (quantization sweep, perplexity/KLD, speed, RSS), \texttt{05\_parse.py} (tables and plots) and \texttt{06\_term\_shot.py} (renders the terminal figures below). Typical sequence:
+\begin{small}
+\begin{verbatim}
+pip install jax jaxlib sentencepiece \
+  gguf matplotlib pandas
+cmake -B build
+cmake --build build --target \
+  llama-quantize llama-perplexity \
+  llama-bench
+python scripts/01_prep.py
+python scripts/02_train_jax.py 500 16
+python scripts/03_export_gguf.py
+python scripts/04_bench.py
+python scripts/05_parse.py
+\end{verbatim}
+\end{small}
+To use TinyLlama instead, skip the first three scripts, place its F32 or F16 GGUF at \texttt{model/model-f32.gguf}, point the test file in \texttt{04\_bench.py} at held-out text, and run the last two.
+
+\FloatBarrier
+\section{Execution Evidence (Terminal Output)}
+\label{app:evidence}
+The figures below are images rendered from the \emph{actual captured text output} of the commands (written to files and drawn as terminal-style images with a script); they are not photographs of a screen. Long outputs are excerpted and marked ``[...]''. The benchmark in Fig.~\ref{fig:shot_bench} is a third, separate run and its numbers differ from Table~\ref{tab:speed}, which illustrates the run-to-run variability discussed in Section~\ref{sec:disc}.
+
+\begin{figure*}[!htbp]
+\centering
+\includegraphics[width=0.78\textwidth]{shot_env.png}
+\caption{Execution environment (CPU, RAM, library and \texttt{llama.cpp} versions).}
+\label{fig:shot_env}
+\end{figure*}
+
+\begin{figure*}[!htbp]
+\centering
+\includegraphics[width=0.78\textwidth]{shot_data.png}
+\caption{Corpus statistics: 18 books, split sizes in characters and tokens, and the first tokenizer pieces.}
+\label{fig:shot_data}
+\end{figure*}
+
+\begin{figure*}[!htbp]
+\centering
+\includegraphics[width=0.78\textwidth]{shot_train.png}
+\caption{Training log: start, validation checkpoints (steps 100--499) and completion.}
+\label{fig:shot_train}
+\end{figure*}
+
+\begin{figure*}[!htbp]
+\centering
+\includegraphics[width=0.78\textwidth]{shot_export.png}
+\caption{GGUF export of the trained model (F32, 22{,}123{,}648 bytes).}
+\label{fig:shot_export}
+\end{figure*}
+
+\begin{figure*}[!htbp]
+\centering
+\includegraphics[width=0.85\textwidth]{shot_quant.png}
+\caption{\texttt{llama-quantize} to Q4\_K\_M (excerpt): the output matrix becomes Q6\_K, the token embedding and layer weights Q4\_K; overall 21.01~MiB (32.00 BPW) to 3.35~MiB (5.10 BPW).}
+\label{fig:shot_quant}
+\end{figure*}
+
+\begin{figure*}[!htbp]
+\centering
+\includegraphics[width=0.78\textwidth]{shot_ppl.png}
+\caption{\texttt{llama-perplexity} with KL divergence for Q4\_K\_M against the stored F16 distribution (excerpt of the log).}
+\label{fig:shot_ppl}
+\end{figure*}
+
+\begin{figure*}[!htbp]
+\centering
+\includegraphics[width=0.9\textwidth]{shot_bench.png}
+\caption{\texttt{llama-bench} third run for F16 and Q4\_K\_M (one thread). Compare with Table~\ref{tab:speed}.}
+\label{fig:shot_bench}
+\end{figure*}
+
+\begin{figure*}[!htbp]
+\centering
+\includegraphics[width=0.78\textwidth]{shot_gen.png}
+\caption{Greedy continuations of the same prompt from F16, Q4\_K\_M and Q2\_K (60 new tokens; output truncated by the display filter).}
+\label{fig:shot_gen}
+\end{figure*}
+
+\begin{figure*}[!htbp]
+\centering
+\includegraphics[width=0.78\textwidth]{shot_results.png}
+\caption{Summary table printed from \texttt{results.csv} (file size in MiB, compression, test perplexity, unpaired $\Delta$PPL from the CSV, mean KLD, top-1 agreement, generation speed of run 1, peak RSS).}
+\label{fig:shot_results}
+\end{figure*}
+
+\FloatBarrier
+\end{document}

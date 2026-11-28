@@ -1,0 +1,8 @@
+jax
+jaxlib
+sentencepiece
+gguf
+numpy
+pandas
+matplotlib
+pillow

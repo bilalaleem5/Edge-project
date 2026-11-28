@@ -1,0 +1,15 @@
+train tok 3389060 val tok 135368
+params 5.51M
+step 0/500 loss 8.325 elapsed 4s
+step 20/500 loss 6.118 elapsed 42s
+step 40/500 loss 5.757 elapsed 82s
+step 60/500 loss 5.497 elapsed 120s
+step 80/500 loss 5.472 elapsed 160s
+step 100/500 loss 4.930 elapsed 199s
+  VAL loss 5.487 ppl 241.6
+   [...]
+  VAL loss 5.053 ppl 156.5
+  VAL loss 4.791 ppl 120.4
+  VAL loss 4.627 ppl 102.2
+  VAL loss 4.541 ppl 93.7
+DONE 996.506067276001

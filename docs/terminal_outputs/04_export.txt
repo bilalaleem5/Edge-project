@@ -1,0 +1,2 @@
+wrote model/model-f32.gguf
+model/model-f32.gguf  22123648 bytes

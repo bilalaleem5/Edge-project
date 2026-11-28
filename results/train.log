@@ -1,0 +1,33 @@
+train tok 3389060 val tok 135368
+params 5.51M
+step 0/500 loss 8.325 elapsed 4s
+step 20/500 loss 6.118 elapsed 42s
+step 40/500 loss 5.757 elapsed 82s
+step 60/500 loss 5.497 elapsed 120s
+step 80/500 loss 5.472 elapsed 160s
+step 100/500 loss 4.930 elapsed 199s
+  VAL loss 5.487 ppl 241.6
+step 120/500 loss 4.992 elapsed 243s
+step 140/500 loss 4.736 elapsed 282s
+step 160/500 loss 4.788 elapsed 320s
+step 180/500 loss 4.571 elapsed 359s
+step 200/500 loss 4.705 elapsed 400s
+  VAL loss 5.053 ppl 156.5
+step 220/500 loss 4.519 elapsed 446s
+step 240/500 loss 4.568 elapsed 488s
+step 260/500 loss 4.640 elapsed 528s
+step 280/500 loss 4.551 elapsed 566s
+step 300/500 loss 4.395 elapsed 603s
+  VAL loss 4.791 ppl 120.4
+step 320/500 loss 4.433 elapsed 645s
+step 340/500 loss 3.998 elapsed 684s
+step 360/500 loss 4.210 elapsed 724s
+step 380/500 loss 4.264 elapsed 762s
+step 400/500 loss 4.223 elapsed 800s
+  VAL loss 4.627 ppl 102.2
+step 420/500 loss 4.476 elapsed 841s
+step 440/500 loss 4.100 elapsed 879s
+step 460/500 loss 4.257 elapsed 917s
+step 480/500 loss 3.906 elapsed 956s
+  VAL loss 4.541 ppl 93.7
+DONE 996.506067276001

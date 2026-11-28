@@ -1,0 +1,8 @@
+[   1/  39] output.weight                        - [   256,   4096,      1,      1], type =    f32, converting to q6_K .. size =     4.00 MiB ->     0.82 MiB
+[   3/  39] token_embd.weight                    - [   256,   4096,      1,      1], type =    f32, converting to q4_K .. size =     4.00 MiB ->     0.56 MiB
+[   5/  39] blk.0.attn_norm.weight               - [   256,      1,      1,      1], type =    f32, size =    0.001 MiB
+[   7/  39] blk.0.attn_q.weight                  - [   256,    256,      1,      1], type =    f32, converting to q4_K .. size =     0.25 MiB ->     0.04 MiB
+[   9/  39] blk.0.ffn_down.weight                - [   768,    256,      1,      1], type =    f32, converting to q4_K .. size =     0.75 MiB ->     0.11 MiB
+   [...]
+llama_model_quantize_impl: model size  =    21.01 MiB (32.00 BPW)
+llama_model_quantize_impl: quant size  =     3.35 MiB (5.10 BPW)

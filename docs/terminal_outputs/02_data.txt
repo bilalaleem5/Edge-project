@@ -1,0 +1,11 @@
+18 Gutenberg books found
+10828429 data/train.txt
+  464446 data/val.txt
+  400221 data/test.txt
+11693096 total
+train tokens: 3,389,060
+val   tokens:   135,368
+test  tokens:   124,301
+
+tokenizer: SentencePiece BPE, vocab 4096 (first 12 pieces)
+<unk>	0 <s>	0 </s>	0 <0x00>	0 <0x01>	0 <0x02>	0 <0x03>	0 <0x04>	0 <0x05>	0 <0x06>	0 <0x07>	0 <0x08>	0 

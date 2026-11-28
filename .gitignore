@@ -1,0 +1,9 @@
+gutenberg/
+data/
+llama.cpp/
+__pycache__/
+*.aux
+*.log.tmp
+model/model-f32.gguf
+model/params.pkl
+model/f16.kld
